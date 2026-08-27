@@ -52,6 +52,42 @@ class NinjaBackend:
         self._write_ninja()
         self._write_compile_commands()
 
+    def _resolve_sources(self, target) -> List[str]:
+        """Expand a target's source list into concrete source paths.
+
+        Sources may contain shell-style globs (e.g. ``src/*.c``); ninja has no
+        notion of wildcards, so a literal ``build src/*.o: cc src/*.c`` rule
+        would be emitted and fail at build time. Globs are expanded here,
+        relative to the project ``source_dir`` (which is ninja's working
+        directory), and the results are sorted so the generated build file is
+        stable across runs. Entries without glob characters are passed through
+        unchanged so an explicit, not-yet-existing source still surfaces as a
+        clear ninja error rather than silently disappearing.
+        """
+        resolved: List[str] = []
+        for src in target.sources:
+            if any(ch in src for ch in "*?["):
+                matches = sorted(
+                    str(p.relative_to(self.config.source_dir))
+                    for p in self.config.source_dir.glob(src)
+                )
+                resolved.extend(matches)
+            else:
+                resolved.append(src)
+        return resolved
+
+    def _object_path(self, target, src: str) -> str:
+        """Object-file path for *src* within *target*.
+
+        Objects live under a per-target directory (``obj/<target>/...``) so that
+        the same source compiled by two targets — common when a library and an
+        executable share a file, or a module is built twice with different
+        defines — produces distinct outputs. Naming objects by source path alone
+        made two targets emit rules writing the same ``.o``, which ninja rejects
+        with "multiple rules generate ...".
+        """
+        return str((self.build_dir / "obj" / target.name / src).with_suffix(".o"))
+
     def _write_ninja(self) -> None:
         """Write the build.ninja file."""
         ninja_path = self.build_dir / "build.ninja"
@@ -100,8 +136,8 @@ class NinjaBackend:
                         cflags.append(f"-I{inc_dir}")
 
             obj_files = []
-            for src in target.sources:
-                obj = str(Path(self.build_dir / src).with_suffix(".o"))
+            for src in self._resolve_sources(target):
+                obj = self._object_path(target, src)
                 obj_files.append(obj)
                 lines.append(
                     f"build {obj}: cc {src}"
@@ -180,10 +216,11 @@ class NinjaBackend:
                         cflags.append(f"-I{inc_dir}")
 
             flags_str = f" {' '.join(cflags)}" if cflags else ""
-            for src in target.sources:
+            for src in self._resolve_sources(target):
+                obj = self._object_path(target, src)
                 commands.append({
                     "directory": source_dir,
-                    "command": f"{self.toolchain.cc}{flags_str} -c {src}",
+                    "command": f"{self.toolchain.cc}{flags_str} -c {src} -o {obj}",
                     "file": src,
                 })
 

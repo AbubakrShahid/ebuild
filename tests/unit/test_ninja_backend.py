@@ -159,3 +159,94 @@ class TestNinjaBackend:
         assert "libmylib.a" in ninja_content
         assert "-lz" in ninja_content
         assert "-O3" in ninja_content
+
+
+@pytest.mark.ebuild
+class TestNinjaBackendSourceHandling:
+    """Regression tests for per-target object paths and source glob expansion."""
+
+    def test_shared_source_produces_distinct_objects(self, tmp_path):
+        """Two targets using the same source must not collide on the object path.
+
+        Previously both targets named the object after the source path alone
+        (e.g. ``src/util.o``), so ninja saw two rules writing the same output
+        and aborted with "multiple rules generate ...". Objects now live under a
+        per-target directory.
+        """
+        lib = TargetConfig(
+            name="util", target_type="static_library", sources=["src/util.c"],
+        )
+        app = TargetConfig(
+            name="app", target_type="executable",
+            sources=["src/main.c", "src/util.c"], depends=["util"],
+            defines=["APP=1"],
+        )
+        config = ProjectConfig(
+            name="shared", version="1.0.0", targets=[lib, app], source_dir=tmp_path,
+        )
+        toolchain = ResolvedToolchain(cc="cc", cxx="c++", ar="ar")
+
+        build_dir = tmp_path / "_build"
+        NinjaBackend(config, build_dir, toolchain).generate()
+        ninja = (build_dir / "build.ninja").read_text(encoding="utf-8")
+
+        # Collect every "build <out>: cc <in>" output path and assert uniqueness.
+        outputs = [
+            line.split("build ", 1)[1].split(":", 1)[0].strip()
+            for line in ninja.splitlines()
+            if line.startswith("build ") and ": cc " in line
+        ]
+        assert len(outputs) == len(set(outputs)), (
+            f"duplicate object outputs would break ninja: {outputs}"
+        )
+        # The shared source appears once per target, in each target's own dir.
+        assert any("obj/util/src/util.o" in o for o in outputs)
+        assert any("obj/app/src/util.o" in o for o in outputs)
+        # The app's define stays on the app's object only.
+        assert "APP=1" in ninja
+
+    def test_source_glob_is_expanded(self, tmp_path):
+        """A glob source pattern must expand to real files, not a literal rule.
+
+        ninja has no wildcard support, so an unexpanded ``src/*.c`` produced
+        ``build src/*.o: cc src/*.c`` and failed at build time.
+        """
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "a.c").write_text("int a(void){return 0;}\n")
+        (tmp_path / "src" / "b.c").write_text("int b(void){return 0;}\n")
+
+        target = TargetConfig(
+            name="app", target_type="executable", sources=["src/*.c"],
+        )
+        config = ProjectConfig(
+            name="globbed", version="1.0.0", targets=[target], source_dir=tmp_path,
+        )
+        toolchain = ResolvedToolchain(cc="cc", cxx="c++", ar="ar")
+
+        build_dir = tmp_path / "_build"
+        NinjaBackend(config, build_dir, toolchain).generate()
+        ninja = (build_dir / "build.ninja").read_text(encoding="utf-8")
+
+        assert "src/*.c" not in ninja, "glob pattern leaked into build.ninja"
+        assert "cc src/a.c" in ninja
+        assert "cc src/b.c" in ninja
+
+        # compile_commands.json should list the expanded files too.
+        cc_data = json.loads((build_dir / "compile_commands.json").read_text())
+        files = sorted(e["file"] for e in cc_data)
+        assert files == ["src/a.c", "src/b.c"]
+
+    def test_glob_expansion_is_sorted_and_stable(self, tmp_path):
+        """Expanded globs are sorted so generated output is deterministic."""
+        (tmp_path / "src").mkdir()
+        for name in ["c.c", "a.c", "b.c"]:
+            (tmp_path / "src" / name).write_text("\n")
+        target = TargetConfig(
+            name="app", target_type="executable", sources=["src/*.c"],
+        )
+        config = ProjectConfig(
+            name="g", version="1.0.0", targets=[target], source_dir=tmp_path,
+        )
+        toolchain = ResolvedToolchain(cc="cc", cxx="c++", ar="ar")
+        backend = NinjaBackend(config, tmp_path / "_build", toolchain)
+        assert backend._resolve_sources(target) == ["src/a.c", "src/b.c", "src/c.c"]
